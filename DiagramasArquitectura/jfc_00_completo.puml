@@ -1,0 +1,189 @@
+@startuml
+' =========================================================
+' AWS JFC - Diagrama optimizado para legibilidad en imagen
+' =========================================================
+title Arquitectura objetivo AWS - Aplicación web escalable y altamente disponible
+
+left to right direction
+skinparam shadowing false
+skinparam dpi 180
+skinparam defaultFontName Arial
+skinparam defaultFontSize 13
+skinparam linetype ortho
+skinparam packageStyle rectangle
+skinparam wrapWidth 170
+skinparam nodesep 35
+skinparam ranksep 35
+skinparam ArrowThickness 1.2
+skinparam ArrowColor #556070
+skinparam PackageBorderColor #98A2B3
+skinparam PackageFontColor #1F2937
+skinparam RectangleBorderColor #94A3B8
+skinparam RectangleBackgroundColor #FFFFFF
+skinparam DatabaseBorderColor #64748B
+skinparam DatabaseBackgroundColor #FFFFFF
+skinparam QueueBorderColor #64748B
+skinparam QueueBackgroundColor #FFFFFF
+skinparam NoteBorderColor #D6B656
+skinparam NoteBackgroundColor #FFF8DB
+skinparam LegendBorderColor #CBD5E1
+skinparam LegendBackgroundColor #FFFFFF
+skinparam RoundCorner 16
+skinparam actorStyle awesome
+skinparam handwritten false
+skinparam componentStyle rectangle
+
+skinparam package<<edge>> {
+  BackgroundColor #EEF6FF
+  BorderColor #6B9BD1
+}
+skinparam package<<network>> {
+  BackgroundColor #F6F7FB
+  BorderColor #8C98A8
+}
+skinparam package<<app>> {
+  BackgroundColor #F2FBF7
+  BorderColor #6EBB8B
+}
+skinparam package<<data>> {
+  BackgroundColor #FFF8EE
+  BorderColor #E0A55B
+}
+skinparam package<<ops>> {
+  BackgroundColor #F9F5FF
+  BorderColor #9C7EDB
+}
+
+actor "Usuario / Navegador" as user
+cloud "Internet" as internet
+
+package "Capa global / edge" <<edge>> {
+  rectangle "Amazon Route 53\nDNS público" as route53
+  rectangle "AWS WAF + Shield\nProtección L7 + DDoS base" as waf
+  rectangle "Amazon CloudFront\nCDN + caché edge\nTLS termination" as cf
+  rectangle "Amazon S3\nFrontend SPA privado\nSolo vía OAC" as s3
+  rectangle "AWS Certificate Manager\nCertificados TLS" as acm
+}
+
+package "Cuenta AWS / Región principal" {
+
+  package "VPC 10.0.0.0/16" <<network>> {
+
+    package "Subredes públicas\nAZ-a / AZ-b" <<network>> {
+      rectangle "Application Load Balancer\nHTTPS :443\nHealth checks" as alb
+      rectangle "NAT Gateway A / B" as nat
+    }
+
+    package "Subredes privadas de aplicación\nAZ-a / AZ-b" <<app>> {
+      rectangle "Amazon ECS / AWS Fargate\nServicio backend-api\nTareas xN + Auto Scaling" as api
+      rectangle "Amazon ECS / AWS Fargate\nServicio worker\nProcesamiento interno / batch" as worker
+      rectangle "Amazon RDS Proxy\nPool de conexiones" as rdsproxy
+    }
+
+    package "Subredes privadas de datos\nAZ-a / AZ-b" <<data>> {
+      database "Amazon Aurora Serverless v2\nPostgreSQL-Compatible\nBackups + PITR" as aurora
+      rectangle "Amazon ElastiCache Serverless\nRedis-compatible\nCache / sesiones" as cache
+    }
+
+    package "Acceso privado a servicios AWS" <<network>> {
+      rectangle "VPC Endpoints\nS3 / ECR / Logs / SQS /\nSecrets Manager / KMS" as vpce
+    }
+  }
+
+  package "Servicios de integración y operación" <<ops>> {
+    queue "Amazon SQS\nCola principal + DLQ" as sqs
+    rectangle "AWS Lambda\nProcesamiento por evento" as lambda
+    rectangle "Amazon EventBridge\nJobs y eventos programados" as eventbridge
+    rectangle "Amazon ECR\nRepositorio de imágenes" as ecr
+    rectangle "AWS Secrets Manager\nSecretos / credenciales" as sm
+    rectangle "Amazon CloudWatch + X-Ray\nLogs / métricas / trazas" as obs
+    rectangle "IAM + KMS + CloudTrail +\nConfig + GuardDuty\nControles transversales" as controls
+  }
+}
+
+' Flujo principal
+user --> internet
+internet --> route53 : DNS
+route53 --> cf
+waf ..> cf
+acm ..> cf
+acm ..> alb
+
+cf --> s3 : Contenido estático
+cf --> alb : /api/* HTTPS
+alb --> api : Balanceo L7
+
+api --> cache : Lectura / escritura
+api --> sqs : Publicación de eventos
+api --> rdsproxy : SQL
+worker --> sqs : Consumo / publicación
+worker --> rdsproxy : SQL
+sqs --> lambda : Trigger
+lambda --> rdsproxy : Si aplica
+eventbridge --> lambda : Jobs cortos
+eventbridge --> worker : Jobs largos
+rdsproxy --> aurora
+
+api --> vpce : Acceso privado AWS
+worker --> vpce : Acceso privado AWS
+nat ..> api : Egreso controlado
+nat ..> worker : Egreso controlado
+
+ecr ..> api : Pull de imágenes
+ecr ..> worker : Pull de imágenes
+sm ..> api : Secretos
+sm ..> worker : Secretos
+sm ..> lambda : Secretos
+obs ..> api : Telemetría
+obs ..> worker : Telemetría
+obs ..> lambda : Telemetría
+controls ..> "Cuenta AWS / Región principal" : Gobierno, cifrado y auditoría
+
+' Anclas de layout
+route53 -[hidden]right-> waf
+waf -[hidden]right-> cf
+cf -[hidden]down-> s3
+cf -[hidden]right-> alb
+alb -[hidden]down-> api
+api -[hidden]right-> worker
+worker -[hidden]down-> rdsproxy
+rdsproxy -[hidden]down-> aurora
+aurora -[hidden]right-> cache
+sqs -[hidden]down-> lambda
+lambda -[hidden]down-> eventbridge
+ecr -[hidden]down-> sm
+sm -[hidden]down-> obs
+obs -[hidden]down-> controls
+
+note right of alb
+Único punto de entrada al backend.
+El worker no se expone públicamente.
+end note
+
+note right of vpce
+Los VPC Endpoints reducen exposición
+y ayudan a disminuir consumo por NAT.
+end note
+
+note bottom of controls
+Se agrupan como controles transversales
+para mejorar legibilidad del diagrama.
+end note
+
+legend right
+|= Dominio |= Elementos |
+| Edge | Route 53, WAF/Shield, CloudFront, ACM, S3 |
+| Red | VPC, subredes, ALB, NAT, VPC Endpoints |
+| Aplicación | ECS/Fargate, API, Worker, RDS Proxy |
+| Datos | Aurora Serverless v2, ElastiCache |
+| Operación | SQS, Lambda, EventBridge, ECR, observabilidad y controles transversales |
+
+Flujo resumido:
+1. Usuario -> Route 53 -> CloudFront
+2. CloudFront entrega frontend desde S3
+3. CloudFront enruta /api/* al ALB
+4. ALB balancea hacia la API en ECS/Fargate
+5. La API usa cache, SQS y Aurora vía RDS Proxy
+6. Worker y Lambda atienden procesamiento asíncrono
+endlegend
+@enduml
